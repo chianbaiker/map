@@ -1,0 +1,764 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>导航地址管理</title>
+<!--
+  ============================================================
+  导航地址管理 -- 文件导览（看代码前先读这里）
+
+  这个文件一共三大块，按 style / body / script 三对标签分开：
+    1) <style>    样式：分「基础 / 页面 / 弹窗 / 导入导出」四段
+    2) <body>     页面结构：顶部定位栏、搜索框、工具栏、地址列表、两个弹窗
+    3) <script>   逻辑：按下面的「模块」顺序从上往下排
+       |- 1. 配置       高德 Web 服务 Key
+       |- 2. 小工具     id、坐标校验、转义、距离、提示
+       |- 3. 数据存取   state 状态 + 读/写本地存储
+       |- 4. 高德接口   Key 自检、定位、逆地理、搜索
+       |- 5. 地址的增删改查 + 渲染列表
+       |- 6. 跳转高德导航
+       |- 7. 导入 / 导出备份
+       |- 8. 事件绑定   页面上所有点击/输入集中在这里
+       |- 9. 启动       最后 3 行
+
+  数据流很简单：
+    操作 → 改 state.addresses → save() 写入手机本地 → render() 刷新列表
+    换手机：导出备份（JSON 文件 / 文本）→ 新手机导入恢复
+  ============================================================
+-->
+<style>
+/* ===================== 基础 ===================== */
+    * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f2f2f7; }
+    button { cursor: pointer; }
+
+/* ===================== 页面结构 ===================== */
+    .page { background: #f2f2f7; min-height: 100vh; padding-bottom: 40px; }
+
+    /* 顶部：标题 + 当前位置 */
+    .header { background: #fff; padding: 16px; position: sticky; top: 0; z-index: 10; border-bottom: 1px solid #e5e5ea; }
+    .title { font-size: 18px; font-weight: 600; text-align: center; margin-bottom: 12px; }
+    .location-bar { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #666; }
+    .location-text { display: flex; align-items: center; gap: 6px; flex: 1; overflow: hidden; }
+    .location-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .location-dot { width: 8px; height: 8px; border-radius: 50%; background: #ccc; flex-shrink: 0; }
+    .location-dot.loading { background: #f0ad4e; }
+    .location-dot.ok { background: #34c759; }
+    .location-dot.fail { background: #ff3b30; }
+    .refresh-btn { color: #007aff; font-size: 13px; padding: 4px 8px; flex-shrink: 0; }
+
+    /* 搜索框 + 联想下拉 */
+    .add-section { background: #fff; padding: 12px; display: flex; gap: 8px; align-items: flex-start; position: sticky; top: 73px; z-index: 9; border-bottom: 1px solid #e5e5ea; }
+    .input-wrap { flex: 1; position: relative; }
+    .address-input { width: 100%; padding: 10px 12px; border: 1px solid #d1d1d6; border-radius: 10px; font-size: 15px; outline: none; }
+    .address-input:focus { border-color: #007aff; }
+    .btn-add { background: #007aff; color: #fff; border: none; padding: 10px 18px; border-radius: 10px; font-size: 15px; font-weight: 500; white-space: nowrap; }
+    .suggestions { position: absolute; top: calc(100% + 4px); left: 0; right: 0; background: #fff; border-radius: 10px; box-shadow: 0 4px 16px rgba(0,0,0,.15); max-height: 320px; overflow-y: auto; z-index: 20; }
+    .suggestion-item { padding: 10px 12px; border-bottom: 1px solid #f0f0f0; }
+    .suggestion-item:last-child { border-bottom: none; }
+    .suggestion-item:active { background: #f2f2f7; }
+    .suggestion-name { font-size: 15px; color: #1c1c1e; display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .suggestion-dist { font-size: 12px; color: #34c759; flex-shrink: 0; font-weight: 500; }
+    .suggestion-address { font-size: 12px; color: #999; margin-top: 2px; }
+    .loc-action { background: #e8f0fe; color: #007aff; border: none; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin: 0 12px 10px; text-align: left; width: calc(100% - 24px); }
+
+    /* 导出 / 导入 工具栏 */
+    .toolbar { display: flex; gap: 8px; padding: 0 12px 10px; }
+    .toolbar button { flex: 1; background: #fff; border: 1px solid #d1d1d6; border-radius: 10px; padding: 11px 6px; font-size: 14px; color: #007aff; }
+    .toolbar button:active { background: #f2f2f7; }
+    .backup-tip { text-align: center; font-size: 12px; color: #8e8e93; margin-top: 6px; }
+
+    /* 地址卡片列表 */
+    .list { padding: 12px; }
+    .list-title { font-size: 14px; color: #666; margin-bottom: 8px; }
+    .addr-card { background: #fff; border-radius: 12px; padding: 14px; margin-bottom: 10px; display: flex; align-items: center; gap: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.04); }
+    .addr-card:active { background: #fafafa; }
+    .addr-icon { width: 40px; height: 40px; border-radius: 8px; background: #e8f0fe; display: flex; align-items: center; justify-content: center; font-size: 18px; flex-shrink: 0; }
+    .addr-info { flex: 1; overflow: hidden; }
+    .addr-name { font-size: 16px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .addr-remark { font-size: 12px; color: #999; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .addr-coord { font-size: 12px; color: #999; margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+    .addr-dist { color: #34c759; font-weight: 500; }
+    .addr-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+    .addr-edit { color: #8e8e93; font-size: 18px; padding: 4px 8px; line-height: 1; }
+    .addr-delete { color: #ff3b30; font-size: 20px; padding: 4px 8px; line-height: 1; }
+    .empty { text-align: center; color: #999; padding: 60px 20px; }
+    .footer-tip { text-align: center; font-size: 12px; color: #999; margin-top: 20px; padding: 0 20px; }
+
+    /* 提示条：Key 自检结果 / 跳转诊断 */
+    .key-tip { margin: 12px; padding: 12px 14px; background: #fff4e5; border: 1px solid #ffd591; border-radius: 10px; font-size: 13px; color: #8a6d3b; line-height: 1.7; }
+    .diag { margin: 12px; padding: 10px 12px; background: #eef; border: 1px solid #ccd; border-radius: 10px; font-size: 12px; color: #335; white-space: pre-wrap; }
+    .toast { position: fixed; left: 50%; top: 50%; transform: translate(-50%,-50%); background: rgba(0,0,0,.75); color: #fff; padding: 10px 20px; border-radius: 8px; font-size: 14px; z-index: 100; }
+
+/* ===================== 弹窗（编辑 / 导入 / 导出共用） ===================== */
+    .modal-mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 200; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .modal-mask[hidden] { display: none; }
+    .modal-box { background: #fff; border-radius: 14px; width: 100%; max-width: 400px; padding: 20px; box-shadow: 0 10px 30px rgba(0,0,0,.2); }
+    .modal-title { font-size: 17px; font-weight: 600; text-align: center; margin-bottom: 16px; }
+    .modal-label { font-size: 14px; color: #666; margin-bottom: 6px; display: block; }
+    .modal-input { width: 100%; padding: 12px; border: 1px solid #d1d1d6; border-radius: 10px; font-size: 15px; outline: none; }
+    .modal-input:focus { border-color: #007aff; }
+    .modal-input-group { margin-bottom: 16px; }
+    .modal-actions { display: flex; flex-direction: column; gap: 10px; margin-top: 20px; }
+    .modal-btn { padding: 12px; border-radius: 10px; font-size: 16px; font-weight: 500; border: none; background: #f2f2f7; color: #333; }
+    .modal-btn.primary { background: #007aff; color: #fff; }
+    .modal-actions.row { flex-direction: row; }
+
+/* ===================== 导入 / 导出弹窗专用 ===================== */
+    .msg { font-size: 13px; line-height: 1.7; color: #3a3a3c; margin-bottom: 12px; }
+    .msg.ok { color: #1a8a4a; }
+    .msg.err { color: #d0312d; }
+    .backup-text { width: 100%; height: 130px; border: 1px solid #d1d1d6; border-radius: 10px; padding: 10px; font-size: 12px; font-family: menlo, monospace; }
+</style>
+</head>
+<body>
+<div class="page">
+
+    <!-- ===== 顶部：标题 + 当前位置 ===== -->
+    <div class="header">
+        <div class="title">导航地址管理</div>
+        <div class="location-bar">
+            <div class="location-text">
+                <div class="location-dot" id="locDot"></div>
+                <span class="location-label" id="locText">正在定位…</span>
+            </div>
+            <span class="refresh-btn" id="refreshBtn">刷新</span>
+        </div>
+        <div class="add-section">
+            <div class="input-wrap">
+                <input class="address-input" id="keyword" placeholder="输入地名/店名，如：超市、学校" autocomplete="off">
+                <div class="suggestions" id="suggestBox"></div>
+            </div>
+            <button class="btn-add" id="addBtn">添加</button>
+        </div>
+    </div>
+
+    <!-- 定位成功后出现：把当前位置存成一条地址 -->
+    <button class="loc-action" id="locAction" hidden>将「当前位置」加入导航列表</button>
+
+    <!-- ===== 导出 / 导入 ===== -->
+    <div class="toolbar">
+        <button id="btnExport">导出备份</button>
+        <button id="btnImport">导入恢复</button>
+        <input type="file" id="importFile" accept=".json,application/json,.txt" hidden>
+    </div>
+
+    <!-- ===== 地址列表 ===== -->
+    <div class="list" id="listBox"></div>
+    <div class="empty" id="emptyBox">暂无地址，添加后点击即可导航</div>
+
+    <div class="footer-tip">点击地址卡片可直接跳转高德地图导航 </div>
+    <div class="backup-tip">换手机前先点「导出备份」保存一份，新手机用「导入恢复」读回来。</div>
+    <div class="key-tip" id="keyTip" hidden></div>
+    <div class="diag" id="diagBox" hidden></div>
+
+    <!-- ===== 弹窗 1：导出备份 ===== -->
+    <div class="modal-mask" id="exportModal" hidden>
+        <div class="modal-box">
+            <div class="modal-title">导出备份</div>
+            <div class="msg" id="expMsg"></div>
+            <textarea class="backup-text" id="expText" readonly hidden></textarea>
+            <div class="modal-actions">
+                <button class="modal-btn primary" id="expDownload">下载备份文件</button>
+                <button class="modal-btn" id="expCopy">复制备份文本</button>
+                <button class="modal-btn" id="expShowText">显示全部文本</button>
+                <button class="modal-btn" id="expClose">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== 弹窗 2：导入恢复 ===== -->
+    <div class="modal-mask" id="importModal" hidden>
+        <div class="modal-box">
+            <div class="modal-title">导入恢复</div>
+            <div class="msg" id="impMsg">选择备份文件，或把之前复制的备份文本粘进来。</div>
+            <textarea class="backup-text" id="impText" placeholder="在此粘贴备份文本（以 { 开头）"></textarea>
+            <div class="modal-actions">
+                <button class="modal-btn primary" id="impPick">选择备份文件</button>
+                <button class="modal-btn" id="impPaste">粘贴文本导入</button>
+                <button class="modal-btn" id="impClose">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ===== 弹窗 3：编辑地址（名称 + 备注） ===== -->
+    <div class="modal-mask" id="editModal" hidden>
+        <div class="modal-box">
+            <div class="modal-title">编辑地址</div>
+            <div class="modal-input-group">
+                <label class="modal-label">地址名称 *</label>
+                <input class="modal-input" id="editName" placeholder="如：接娃奶茶">
+            </div>
+            <div class="modal-input-group">
+                <label class="modal-label">备注（可选）</label>
+                <input class="modal-input" id="editRemark" placeholder="如：B1层停车场、走西门最近">
+            </div>
+            <div class="modal-actions row">
+                <button class="modal-btn" id="editCancel">取消</button>
+                <button class="modal-btn primary" id="editSave">保存</button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+'use strict';
+
+/* ============================================================
+   1. 配置
+   ============================================================ */
+const AMAP_WEB_KEY = 'aafb549191e1ababd28f5327c82fc911'; // 高德「Web 服务」Key：搜索 / 定位 / 逆地理用，跳转导航本身不收费
+const STORE_KEY    = 'navAddresses';                      // 地址保存在手机本地存储里的名字
+const AMAP         = 'https://restapi.amap.com/v3';       // 高德 REST 接口统一前缀
+
+/* ============================================================
+   2. 小工具
+   ============================================================ */
+const $ = id => document.getElementById(id);
+
+/** 生成唯一编号：每条地址靠它区分，删除/编辑/导入都按编号找，不会删错 */
+let idSeed = 1;
+function genId() { return Date.now().toString(36) + '_' + (idSeed++).toString(36); }
+
+/** 坐标校验：所有存进来的地址都必须先过这一关，避免“地址空白 / 打不开导航” */
+function isValidCoord(lon, lat) {
+    const lo = parseFloat(lon), la = parseFloat(lat);
+    return !isNaN(lo) && !isNaN(la) && lo >= -180 && lo <= 180 && la >= -90 && la <= 90;
+}
+
+/** 文本转安全 HTML，防止名称里的特殊字符把页面撑坏 */
+function escapeHtml(s) { return String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+/** 直线距离（米），用于排序和显示离当前位置多远 */
+function calcDistance(lng1, lat1, lng2, lat2) {
+    const R = 6371000, toRad = d => d * Math.PI / 180;
+    const dLat = toRad(lat2 - lat1), dLng = toRad(lng2 - lng1);
+    const x = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+    return 2 * R * Math.asin(Math.sqrt(x));
+}
+function formatDist(m) {
+    if (m == null || isNaN(m)) return '';
+    return m < 1000 ? Math.round(m) + 'm' : (m / 1000).toFixed(1) + 'km';
+}
+
+/** 轻提示，1.8 秒后自动消失 */
+function toast(msg) {
+    const t = document.createElement('div');
+    t.className = 'toast'; t.textContent = msg;
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 1800);
+}
+
+/** 复制文本：优先剪贴板接口，失败再用隐藏文本框兜底 */
+async function copyText(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch (e) { /* 继续走兜底 */ }
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.focus(); ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    ta.remove();
+    return ok;
+}
+
+/** 请求高德接口的小封装，失败时返回 null，不抛出 */
+function amapGet(path, params) {
+    const url = `${AMAP}/${path}?key=${AMAP_WEB_KEY}&` + new URLSearchParams(params).toString();
+    return fetch(url).then(r => r.json()).catch(() => null);
+}
+
+/* ============================================================
+   3. 数据：state 是全局唯一的数据源，改动后一律 save() + render()
+   ============================================================ */
+const state = {
+    addresses: [],    // 地址列表 { id, name, remark, lon, lat, _isCurrent? }
+    currentPos: null, // 当前位置 { lng, lat }
+    currentAddr: '',  // 当前位置对应的文字地址
+    currentCity: '',
+    currentDistrict: '',
+    suggestions: [],  // 搜索联想结果
+    searchTimer: null,
+    editingId: null   // 正在编辑的地址 id
+};
+
+/** 从手机本地读出地址；旧数据缺编号/备注时补上 */
+function loadAddresses() {
+    try {
+        const saved = localStorage.getItem(STORE_KEY);
+        if (saved) {
+            state.addresses = JSON.parse(saved).map(a => ({
+                id: a.id || genId(),
+                name: a.name || '',
+                remark: a.remark || '',
+                lon: parseFloat(a.lon),
+                lat: parseFloat(a.lat),
+                _isCurrent: !!a._isCurrent
+            })).filter(a => a.name);
+        }
+    } catch (e) { console.warn('读取本地地址失败', e); }
+}
+
+/** 写入手机本地 */
+function saveAddresses() {
+    localStorage.setItem(STORE_KEY, JSON.stringify(state.addresses));
+}
+
+/** 顶部定位小圆点：loading 黄 / ok 绿 / fail 红 */
+function setLocationStatus(kind, text) {
+    $('locDot').className = 'location-dot ' + kind;
+    $('locText').textContent = text;
+}
+
+/* ============================================================
+   4. 高德接口：Key 自检 / 定位 / 逆地理 / 搜索
+   ============================================================ */
+
+/** 打开页面时检查 Key 是否可用，不可用在顶部黄条提示（不影响导航） */
+function checkApiKey() {
+    if (!AMAP_WEB_KEY) return showKeyTip('[注意] 未填 Key：搜索不可用，定位与导航不受影响');
+    amapGet('geocode/regeo', { location: '116.397428,39.90923', extensions: 'base' }).then(d => {
+        if (!d) return;
+        if (d.status === '1') $('keyTip').hidden = true;
+        else if (d.infocode === '10001') showKeyTip('[注意] Key 无效/过期');
+        else if (d.infocode === '10020' || d.info === 'USERKEY_PLAT_NOMATCH') showKeyTip('[注意] Key 类型不匹配：必须是「Web 服务」Key');
+        else showKeyTip(`[注意] ${d.info}（${d.infocode}）`);
+    });
+}
+function showKeyTip(text) { $('keyTip').textContent = text; $('keyTip').hidden = false; }
+
+/** 定位：先用手机 GPS，失败再用 IP 粗略定位 */
+function locate(silent) {
+    setLocationStatus('loading', silent ? '正在定位…' : '重新定位中…');
+    if (!navigator.geolocation) return locateByIp();
+    navigator.geolocation.getCurrentPosition(
+        pos => onLocated(pos.coords.longitude, pos.coords.latitude),
+        () => { console.warn('GPS 定位失败，改用 IP 定位'); locateByIp(); },
+        { enableHighAccuracy: true, timeout: 10000 }
+    );
+}
+function locateByIp() {
+    if (!AMAP_WEB_KEY) return setLocationStatus('fail', '定位失败，可点刷新重试');
+    amapGet('ip', {}).then(d => {
+        if (d && d.status === '1' && d.rectangle) {
+            const [lng, lat] = d.rectangle.split(';')[0].split(',').map(parseFloat);
+            if (isValidCoord(lng, lat)) return onLocated(lng, lat, d.city);
+        }
+        setLocationStatus('fail', '定位失败，可点刷新重试');
+    });
+}
+/** 定位成功：记住坐标 → 查文字地址 → 刷新列表 */
+function onLocated(lng, lat, cityFallback) {
+    if (!isValidCoord(lng, lat)) return setLocationStatus('fail', '定位坐标异常，可点刷新重试');
+    state.currentPos = { lng, lat };
+    setLocationStatus('ok', '当前位置：' + (cityFallback || '已获取'));
+    renderAddresses();
+    amapGet('geocode/regeo', { location: `${lng},${lat}`, radius: 1000, extensions: 'base' }).then(d => {
+        if (!d || d.status !== '1' || !d.regeocode) return;
+        const c = d.regeocode.addressComponent || {};
+        state.currentCity = c.city || c.district || '';
+        state.currentDistrict = c.district || '';
+        state.currentAddr = [c.city || c.district || c.province, c.district, c.township].filter(Boolean).join('·')
+                         || d.regeocode.formatted_address || state.currentCity;
+        setLocationStatus('ok', '当前位置：' + state.currentAddr);
+        renderAddresses();
+    });
+}
+
+/** 输入关键词 → 带防抖搜索，结果按距离从近到远 */
+function onKeywordInput() {
+    const kw = $('keyword').value.trim();
+    clearTimeout(state.searchTimer);
+    if (!kw) return ($('suggestBox').innerHTML = '');
+    state.searchTimer = setTimeout(() => searchPlaces(kw), 350);
+}
+function searchPlaces(keyword) {
+    if (!AMAP_WEB_KEY) return renderSuggestions([]);
+    const pos = state.currentPos;
+    const city = state.currentDistrict || state.currentCity || '全国';
+    const base = { keywords: keyword, city, citylimit: 'false', offset: 25 };
+    if (pos) Object.assign(base, { location: `${pos.lng},${pos.lat}`, radius: 50000 });
+    amapGet('place/text', base).then(d => {
+        if (d && d.status === '1' && d.pois && d.pois.length) return renderSuggestions(d.pois);
+        if (pos) amapGet('place/text', { keywords: keyword, city: '全国', citylimit: 'false', offset: 25 })
+                        .then(d2 => renderSuggestions(d2 && d2.pois ? d2.pois : []));
+        else renderSuggestions([]);
+    });
+}
+function renderSuggestions(pois) {
+    const pos = state.currentPos;
+    state.suggestions = pois.map(p => {
+        const [lon, lat] = (p.location || ',').split(',').map(parseFloat);
+        return Object.assign({}, p, { lon, lat, dist: isValidCoord(lon, lat) && pos ? calcDistance(pos.lng, pos.lat, lon, lat) : null });
+    }).sort((a, b) => (a.dist ?? 1e15) - (b.dist ?? 1e15));
+    $('suggestBox').innerHTML = state.suggestions.slice(0, 15).map(p => `
+        <div class="suggestion-item" data-name="${escapeHtml(p.name)}" data-lon="${p.lon}" data-lat="${p.lat}">
+            <div class="suggestion-name">${highlightKeyword(p.name)}<span class="suggestion-dist">${formatDist(p.dist)}</span></div>
+            <div class="suggestion-address">${escapeHtml(p.adname || p.address || '')}</div>
+        </div>`).join('');
+}
+/** 联想列表里把命中的关键词标蓝 */
+function highlightKeyword(name) {
+    const kw = $('keyword').value.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!kw) return escapeHtml(name);
+    return escapeHtml(name).replace(new RegExp(kw, 'gi'), m => `<span style="color:#007aff;font-weight:600">${m}</span>`);
+}
+
+/* ============================================================
+   5. 地址的增 / 删 / 改 + 列表渲染
+   ============================================================ */
+
+/** 点联想项：加入列表 */
+function addFromSuggestion(item) {
+    const { name, lon, lat } = item.dataset;
+    if (!isValidCoord(lon, lat)) return toast('该地点缺少坐标，请换一个');
+    state.addresses.push({ id: genId(), name, remark: '', lon: parseFloat(lon), lat: parseFloat(lat) });
+    afterAddressChange('已添加');
+}
+
+/** 把当前位置加入列表（只加一次） */
+function addCurrentPosition() {
+    if (!state.currentPos) return toast('暂未获取到当前位置');
+    if (state.addresses.some(a => a._isCurrent)) return toast('当前位置已在列表中');
+    state.addresses.unshift({
+        id: genId(),
+        name: state.currentAddr ? '[当前位置]（' + state.currentAddr + '）' : '[当前位置]',
+        remark: '', lon: state.currentPos.lng, lat: state.currentPos.lat, _isCurrent: true
+    });
+    afterAddressChange('已添加当前位置');
+}
+
+/** 点「添加」：没联想时用输入的文字建一条，坐标取当前位置；没定位就手填经纬度 */
+function addManual() {
+    const name = $('keyword').value.trim();
+    if (!name) return toast('请输入地名');
+    if (state.currentPos) {
+        state.addresses.push({ id: genId(), name, remark: '', lon: state.currentPos.lng, lat: state.currentPos.lat });
+        return afterAddressChange('已添加（坐标为当前位置）');
+    }
+    const input = prompt('未定位，请输入经纬度（经度+逗号+纬度，如 109.73,38.28）');
+    if (!input) return;
+    const [lon, lat] = input.split(',').map(Number);
+    if (!isValidCoord(lon, lat)) return toast('格式错误或坐标超范围');
+    state.addresses.push({ id: genId(), name, remark: '', lon, lat });
+    afterAddressChange();
+}
+
+/** 删除：按 id 找，不受排序影响 */
+function deleteAddress(id) {
+    const idx = state.addresses.findIndex(a => a.id === id);
+    if (idx < 0) return;
+    state.addresses.splice(idx, 1);
+    afterAddressChange();
+}
+
+/** 统一的“改动后”收尾：清空输入 → 存盘 → 刷新 */
+function afterAddressChange(msg) {
+    $('keyword').value = '';
+    $('suggestBox').innerHTML = '';
+    saveAddresses();
+    renderAddresses();
+    if (msg) toast(msg);
+}
+
+/* ---- 编辑弹窗 ---- */
+function openEditDialog(id) {
+    const addr = state.addresses.find(a => a.id === id);
+    if (!addr) return;
+    state.editingId = id;
+    $('editName').value = addr.name;
+    $('editRemark').value = addr.remark;
+    $('editModal').hidden = false;
+    $('editName').focus();
+}
+function closeEditDialog() { $('editModal').hidden = true; state.editingId = null; }
+function saveEdit() {
+    const addr = state.addresses.find(a => a.id === state.editingId);
+    if (!addr) return closeEditDialog();
+    const name = $('editName').value.trim();
+    if (!name) return toast('地址名称不能为空');
+    addr.name = name;
+    addr.remark = $('editRemark').value.trim();
+    afterAddressChange('修改成功');
+    closeEditDialog();
+}
+
+/** 排序：当前位置置顶，其余按离当前位置由近到远 */
+function sortedAddresses() {
+    const pos = state.currentPos;
+    return state.addresses.slice().sort((a, b) => {
+        if (!!a._isCurrent !== !!b._isCurrent) return a._isCurrent ? -1 : 1;
+        if (!pos || !isValidCoord(a.lon, a.lat) || !isValidCoord(b.lon, b.lat)) return 0;
+        return calcDistance(pos.lng, pos.lat, a.lon, a.lat) - calcDistance(pos.lng, pos.lat, b.lon, b.lat);
+    });
+}
+
+/** 重新画地址列表 */
+function renderAddresses() {
+    $('locAction').hidden = !state.currentAddr;
+    if (!state.addresses.length) {
+        $('listBox').innerHTML = '';
+        $('emptyBox').style.display = 'block';
+        return;
+    }
+    $('emptyBox').style.display = 'none';
+    const pos = state.currentPos;
+    $('listBox').innerHTML = '<div class="list-title">已添加地址（点击跳转导航）</div>' + sortedAddresses().map(a => {
+        const dist = (pos && !a._isCurrent) ? `<span class="addr-dist">· ${formatDist(calcDistance(pos.lng, pos.lat, a.lon, a.lat))}</span>` : '';
+        const tag = a._isCurrent ? '<span class="addr-dist">当前位置</span>' : '';
+        return `<div class="addr-card" data-id="${a.id}">
+            <div class="addr-icon">📍</div>
+            <div class="addr-info">
+                <div class="addr-name">${escapeHtml(a.name)}</div>
+                ${a.remark ? `<div class="addr-remark">${escapeHtml(a.remark)}</div>` : ''}
+                <div class="addr-coord">${(+a.lat).toFixed(4)}, ${(+a.lon).toFixed(4)}${dist}${tag}</div>
+            </div>
+            <div class="addr-actions">
+                <span class="addr-edit" data-edit="${a.id}">[编辑]</span>
+                <span class="addr-delete" data-del="${a.id}">×</span>
+            </div>
+        </div>`;
+    }).join('');
+}
+
+/* ============================================================
+   6. 跳转高德导航：先试唤起 App，1.5 秒没跳走就用网页版兜底
+   ============================================================ */
+function jumpToNav(addr) {
+    if (!addr) return;
+    const lon = parseFloat(addr.lon), lat = parseFloat(addr.lat);
+    if (!isValidCoord(lon, lat)) return toast('该地址坐标无效，请重新添加');
+    const name = String(addr.name || '目的地').trim();
+    const pos = state.currentPos;
+
+    // 有起点就走“规划路线”，没有就只传终点
+    const scheme = pos
+        ? `iosamap://path?sourceApplication=navapp&sid=current&slat=${pos.lat}&slon=${pos.lng}&sname=我的位置&dlat=${lat}&dlon=${lon}&dname=${encodeURIComponent(name)}&t=0`
+        : `iosamap://navi?sourceApplication=navapp&poiname=${encodeURIComponent(name)}&lat=${lat}&lon=${lon}&dev=0&style=2`;
+    const webUrl = `https://uri.amap.com/navigation?to=${lon},${lat},${encodeURIComponent(name)}&mode=car&policy=1`;
+
+    // 手机上排查用：把这次跳转的参数显示在页面底部
+    const diag = $('diagBox');
+    diag.hidden = false;
+    diag.textContent = `跳转: ${name}\n坐标: ${lat},${lon}\n${scheme}`;
+
+    window.location.href = scheme;
+    const started = Date.now();
+    setTimeout(() => {
+        if (Date.now() - started < 2000 && !document.hidden) window.open(webUrl, '_blank');
+    }, 1500);
+}
+
+/* ============================================================
+   7. 导入 / 导出备份
+   ============================================================ */
+
+/** 导出前筛选：坐标无效的地址不带出去 */
+function validAddresses() {
+    return state.addresses.filter(a => isValidCoord(a.lon, a.lat))
+        .map(a => ({ id: a.id || genId(), name: a.name, remark: a.remark || '', lon: +a.lon, lat: +a.lat }));
+}
+
+/** 备份文件内容（缩进排版，方便用文本方式查看） */
+function buildBackupText() {
+    return JSON.stringify({ app: 'nav-address-manager', v: 2, exportedAt: new Date().toISOString(), addresses: validAddresses() }, null, 2);
+}
+function backupFileName() {
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    return `导航地址备份-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}.json`;
+}
+
+function setExpMsg(html, kind) {
+    const m = $('expMsg');
+    m.innerHTML = html;
+    m.className = 'msg' + (kind ? ' ' + kind : '');
+}
+
+function openExportDialog() {
+    const list = validAddresses();
+    if (!list.length) return toast('暂无可导出的地址');
+    $('expText').value = buildBackupText();
+    $('expText').hidden = true;
+    setExpMsg(`共 <b>${list.length}</b> 条地址。<br>1. 电脑上优先点「下载备份文件」；<br>2. 手机上（尤其加到主屏 / 在微信里打开）下载常常存不了，用「复制备份文本」粘到备忘录或微信，最稳。`);
+    $('exportModal').hidden = false;
+}
+function closeExportDialog() { $('exportModal').hidden = true; }
+
+/** 方案 1：下载 JSON 文件；被浏览器拦下时提示改用复制 */
+function downloadBackup() {
+    const text = buildBackupText(), fname = backupFileName();
+    try {
+        const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+        const a = document.createElement('a');
+        a.href = url; a.download = fname; a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 5000);
+        setExpMsg(`已触发下载「${escapeHtml(fname)}」，请看浏览器下载列表（电脑按 Ctrl+J）。<br>3 秒内没出现文件就是被拦下了，请改用「复制备份文本」。`, 'ok');
+    } catch (e) {
+        setExpMsg('下载失败：' + escapeHtml(e.message) + '<br>请改用「复制备份文本」。', 'err');
+    }
+}
+
+/** 方案 2：复制文本 */
+async function copyBackup() {
+    const ok = await copyText($('expText').value);
+    if (ok) setExpMsg('备份文本已复制 [OK] 粘到备忘录或微信发给自己保存。<br>换手机后打开本页面 →「导入恢复」→「粘贴文本导入」。', 'ok');
+    else { showBackupText(); setExpMsg('自动复制被浏览器拦下了，已展开文本，请手动全选复制。', 'err'); }
+}
+
+/** 方案 3：展开文本手动复制 */
+function showBackupText() {
+    $('expText').hidden = false;
+    $('expText').focus(); $('expText').select();
+    setExpMsg('已展开备份内容，可全选（Ctrl / Cmd + A）后复制。');
+}
+
+/** 解析备份文本：支持本页格式、纯数组、旧版带同步码的格式 */
+function parseBackup(text) {
+    const data = JSON.parse(text);
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.addresses) ? data.addresses : null);
+    if (!list) throw new Error('文件里没有地址数据');
+    const clean = list.filter(a => a && a.name && isValidCoord(a.lon, a.lat)).map(a => ({
+        id: typeof a.id === 'string' && a.id ? a.id : genId(),
+        name: String(a.name),
+        remark: a.remark ? String(a.remark) : '',
+        lon: +a.lon, lat: +a.lat
+    }));
+    if (!clean.length) throw new Error('备份里没有可用地址（名称或坐标缺失）');
+    return clean;
+}
+
+/** 执行导入：mode = merge 合并（默认）/ replace 覆盖 */
+function applyImport(clean, mode) {
+    if (mode === 'replace') {
+        state.addresses = clean;
+    } else {
+        const byId = new Map(state.addresses.map(a => [a.id, a]));
+        const seen = new Set();
+        clean.forEach(a => {
+            if (byId.has(a.id)) { Object.assign(byId.get(a.id), a); return; }               // 同编号 → 更新
+            const key = a.name + '|' + a.lon.toFixed(4) + ',' + a.lat.toFixed(4);
+            if (seen.has(key)) return;                                                      // 备份内部的重复 → 跳过
+            seen.add(key);
+            state.addresses.push(a);
+        });
+    }
+    afterAddressChange();
+    alert(mode === 'replace' ? `已覆盖导入 ${clean.length} 条地址` : `导入完成：本机共 ${state.addresses.length} 条地址（同名同位置不重复）`);
+}
+
+/** 读到地址后问用户：合并还是覆盖。确定 = 合并，取消 = 覆盖 */
+function askImportMode(clean) {
+    if (confirm(`读到 ${clean.length} 条有效地址。\n\n【确定】合并：保留本机地址，只补新的（同名同位置不会重复）\n【取消】覆盖：清空本机，只保留备份里的`)) {
+        applyImport(clean, 'merge');
+    } else {
+        applyImport(clean, 'replace');
+    }
+}
+
+/** 方案 A：选文件导入 */
+function importFromFile(file) {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+        try { askImportMode(parseBackup(String(reader.result || ''))); }
+        catch (e) { alert('导入失败：' + e.message + '\n\n请确认选的是本页导出的 .json 备份；选不对文件的话，可用「粘贴文本导入」。'); }
+    };
+    reader.onerror = () => alert('导入失败：文件读取失败，请重试');
+    reader.readAsText(file, 'utf-8');
+}
+
+function openImportDialog() { $('importModal').hidden = false; }
+function closeImportDialog() { $('importModal').hidden = true; }
+
+/** 方案 B：粘贴文本导入 */
+function importFromText() {
+    const text = $('impText').value.trim();
+    if (!text) return setImportMsg('请先粘贴备份文本', 'err');
+    try {
+        const clean = parseBackup(text);
+        closeImportDialog();
+        askImportMode(clean);
+    } catch (e) {
+        setImportMsg('导入失败：' + escapeHtml(e.message), 'err');
+    }
+}
+function setImportMsg(html, kind) {
+    const m = $('impMsg');
+    m.innerHTML = html;
+    m.className = 'msg' + (kind ? ' ' + kind : '');
+}
+
+/* ============================================================
+   8. 事件绑定：页面所有交互集中在这里
+   ============================================================ */
+function bindEvents() {
+    // 搜索框：输入防抖搜索 / 聚焦重搜 / 失焦收起
+    $('keyword').addEventListener('input', onKeywordInput);
+    $('keyword').addEventListener('focus', () => { if ($('keyword').value.trim()) searchPlaces($('keyword').value.trim()); });
+    $('keyword').addEventListener('blur', () => setTimeout(() => $('suggestBox').innerHTML = '', 200));
+
+    // 联想项：用 mousedown 抢在 blur 之前，避免点不到
+    $('suggestBox').addEventListener('mousedown', e => {
+        const item = e.target.closest('.suggestion-item');
+        if (!item) return;
+        e.preventDefault();
+        addFromSuggestion(item);
+    });
+
+    $('addBtn').addEventListener('click', addManual);
+    $('refreshBtn').addEventListener('click', () => locate(false));
+    $('locAction').addEventListener('click', addCurrentPosition);
+
+    // 地址列表：按点击目标区分 编辑 / 删除 / 卡片跳转
+    $('listBox').addEventListener('click', e => {
+        const editBtn = e.target.closest('.addr-edit');
+        const delBtn  = e.target.closest('.addr-delete');
+        if (editBtn) return openEditDialog(editBtn.dataset.edit);
+        if (delBtn)  return deleteAddress(delBtn.dataset.del);
+        const card = e.target.closest('.addr-card');
+        if (card) jumpToNav(state.addresses.find(a => a.id === card.dataset.id));
+    });
+
+    // 编辑弹窗
+    $('editCancel').addEventListener('click', closeEditDialog);
+    $('editSave').addEventListener('click', saveEdit);
+    $('editModal').addEventListener('click', e => { if (e.target === $('editModal')) closeEditDialog(); });
+    $('editName').addEventListener('keydown', e => { if (e.key === 'Enter') $('editRemark').focus(); });
+    $('editRemark').addEventListener('keydown', e => { if (e.key === 'Enter') saveEdit(); });
+
+    // 导出弹窗
+    $('btnExport').addEventListener('click', openExportDialog);
+    $('expDownload').addEventListener('click', downloadBackup);
+    $('expCopy').addEventListener('click', copyBackup);
+    $('expShowText').addEventListener('click', showBackupText);
+    $('expClose').addEventListener('click', closeExportDialog);
+    $('exportModal').addEventListener('click', e => { if (e.target === $('exportModal')) closeExportDialog(); });
+
+    // 导入弹窗
+    $('btnImport').addEventListener('click', openImportDialog);
+    $('impClose').addEventListener('click', closeImportDialog);
+    $('importModal').addEventListener('click', e => { if (e.target === $('importModal')) closeImportDialog(); });
+    $('impPick').addEventListener('click', () => $('importFile').click());
+    $('impPaste').addEventListener('click', importFromText);
+    $('importFile').addEventListener('change', e => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';   // 清空，方便同一文件重复导入
+        importFromFile(file);
+    });
+}
+
+/* ============================================================
+   9. 启动：读本地地址 → 绑事件 → 画列表 → 查 Key → 定位
+   ============================================================ */
+loadAddresses();
+bindEvents();
+renderAddresses();
+checkApiKey();
+locate(true);
+</script>
+</body>
+</html>
