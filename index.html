@@ -274,7 +274,7 @@ function amapGet(path, params) {
    3. 数据：state 是全局唯一的数据源，改动后一律 save() + render()
    ============================================================ */
 const state = {
-    addresses: [],    // 地址列表 { id, name, remark, lon, lat, _isCurrent? }
+    addresses: [],    // 地址列表 { id, name, remark, lon, lat }
     currentPos: null, // 当前位置 { lng, lat }
     currentAddr: '',  // 当前位置对应的文字地址
     currentCity: '',
@@ -295,8 +295,7 @@ function loadAddresses() {
                 remark: a.remark || '',
                 lon: parseFloat(a.lon),
                 lat: parseFloat(a.lat),
-                _isCurrent: !!a._isCurrent
-            })).filter(a => a.name);
+                            })).filter(a => a.name);
         }
     } catch (e) { console.warn('读取本地地址失败', e); }
 }
@@ -418,16 +417,16 @@ function addFromSuggestion(item) {
     afterAddressChange('已添加');
 }
 
-/** 把当前位置加入列表（只加一次） */
+/** 把当前位置加入列表：每点一次存一条，名称带当时时间，可多次添加不同地点 */
 function addCurrentPosition() {
     if (!state.currentPos) return toast('暂未获取到当前位置');
-    if (state.addresses.some(a => a._isCurrent)) return toast('当前位置已在列表中');
-    state.addresses.unshift({
-        id: genId(),
-        name: state.currentAddr ? '[当前位置]（' + state.currentAddr + '）' : '[当前位置]',
-        remark: '', lon: state.currentPos.lng, lat: state.currentPos.lat, _isCurrent: true
+    const d = new Date(), p2 = n => String(n).padStart(2, '0');
+    const time = `${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+    const place = state.currentAddr || `${(+state.currentPos.lat).toFixed(4)}, ${(+state.currentPos.lng).toFixed(4)}`;
+    afterAddressChange('已添加当前位置', {
+        name: `当前位置 ${time}（${place}）`,
+        remark: '', lon: state.currentPos.lng, lat: state.currentPos.lat
     });
-    afterAddressChange('已添加当前位置');
 }
 
 /** 点「添加」：没联想时用输入的文字建一条，坐标取当前位置；没定位就手填经纬度 */
@@ -455,7 +454,8 @@ function deleteAddress(id) {
 }
 
 /** 统一的“改动后”收尾：清空输入 → 存盘 → 刷新 */
-function afterAddressChange(msg) {
+function afterAddressChange(msg, newAddr) {
+    if (newAddr) state.addresses.push(Object.assign({ id: genId(), remark: '' }, newAddr));
     $('keyword').value = '';
     $('suggestBox').innerHTML = '';
     saveAddresses();
@@ -485,12 +485,11 @@ function saveEdit() {
     closeEditDialog();
 }
 
-/** 排序：当前位置置顶，其余按离当前位置由近到远 */
+/** 排序：按离当前位置由近到远 */
 function sortedAddresses() {
     const pos = state.currentPos;
     return state.addresses.slice().sort((a, b) => {
-        if (!!a._isCurrent !== !!b._isCurrent) return a._isCurrent ? -1 : 1;
-        if (!pos || !isValidCoord(a.lon, a.lat) || !isValidCoord(b.lon, b.lat)) return 0;
+                if (!pos || !isValidCoord(a.lon, a.lat) || !isValidCoord(b.lon, b.lat)) return 0;
         return calcDistance(pos.lng, pos.lat, a.lon, a.lat) - calcDistance(pos.lng, pos.lat, b.lon, b.lat);
     });
 }
@@ -498,7 +497,7 @@ function sortedAddresses() {
 /** 重新画地址列表 */
 function renderAddresses() {
     $('locAction').hidden = !state.currentAddr;
-    if (!state.addresses.length) {
+    if (!state.addresses || !state.addresses.length) {
         $('listBox').innerHTML = '';
         $('emptyBox').style.display = 'block';
         return;
@@ -506,14 +505,13 @@ function renderAddresses() {
     $('emptyBox').style.display = 'none';
     const pos = state.currentPos;
     $('listBox').innerHTML = '<div class="list-title">已添加地址（点击跳转导航）</div>' + sortedAddresses().map(a => {
-        const dist = (pos && !a._isCurrent) ? `<span class="addr-dist">· ${formatDist(calcDistance(pos.lng, pos.lat, a.lon, a.lat))}</span>` : '';
-        const tag = a._isCurrent ? '<span class="addr-dist">当前位置</span>' : '';
+        const dist = (pos ? `<span class="addr-dist">· ${formatDist(calcDistance(pos.lng, pos.lat, a.lon, a.lat))}</span>` : '');
         return `<div class="addr-card" data-id="${a.id}">
             <div class="addr-icon">📍</div>
             <div class="addr-info">
                 <div class="addr-name">${escapeHtml(a.name)}</div>
                 ${a.remark ? `<div class="addr-remark">${escapeHtml(a.remark)}</div>` : ''}
-                <div class="addr-coord">${(+a.lat).toFixed(4)}, ${(+a.lon).toFixed(4)}${dist}${tag}</div>
+                <div class="addr-coord">${(+a.lat).toFixed(4)}, ${(+a.lon).toFixed(4)}${dist}</div>
             </div>
             <div class="addr-actions">
                 <span class="addr-edit" data-edit="${a.id}">[编辑]</span>
